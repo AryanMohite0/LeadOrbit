@@ -232,3 +232,21 @@ class MailboxDailySendCount(models.Model):
                 name='unique_daily_send_count_per_mailbox',
             ),
         ]
+
+
+class CampaignDailySendCount(models.Model):
+    campaign = models.ForeignKey(
+        Campaign,
+        on_delete=models.CASCADE,
+        related_name='daily_send_counts',
+    )
+    date = models.DateField()
+    count = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['campaign', 'date'],
+                name='unique_daily_send_count_per_campaign',
+            ),
+        ]

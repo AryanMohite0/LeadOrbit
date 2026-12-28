@@ -12,13 +12,14 @@ from bs4 import BeautifulSoup
 from django.core import signing
 from django.core.exceptions import ImproperlyConfigured
 from django.db import connection
-from django.test import Client, SimpleTestCase, override_settings
+from django.test import Client, SimpleTestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase, APIRequestFactory, force_authenticate
 
 from campaigns.models import (
-    Campaign, CampaignLead, ConnectedEmailAccount, DailySendCount, MailboxDailySendCount, SequenceStep,
+    Campaign, CampaignDailySendCount, CampaignLead, ConnectedEmailAccount, DailySendCount,
+    MailboxDailySendCount, SequenceStep,
 )
 from campaigns.fields import decrypt_mailbox_credential, encrypt_mailbox_credential
 from campaigns.ai import _apply_merge_tags, personalize_email
@@ -5697,3 +5698,665 @@ class SendEmailStepClaimLockRaceTests(APITestCase):
             mock_send.assert_called_once()
 
 
+class CampaignDailyLimitTests(APITestCase):
+    def setUp(self):
+        self.organization = Organization.objects.create(name='Quota Org', global_daily_send_limit=100)
+        self.user = User.objects.create_user(
+            email='quota@acme.test',
+            password='StrongPass123!',
+            organization=self.organization,
+            role='ADMIN',
+        )
+        self.client.force_authenticate(self.user)
+
+    def _make_account(self, email='sender@acme.test', daily_send_limit=None):
+        return ConnectedEmailAccount.objects.create(
+            organization=self.organization,
+            connected_by=self.user,
+            email_address=email,
+            provider='GOOGLE',
+            access_token='token',
+            refresh_token='refresh',
+            daily_send_limit=daily_send_limit,
+        )
+
+    def _make_campaign(self, name, settings=None, account=None):
+        return Campaign.objects.create(
+            organization=self.organization,
+            name=name,
+            status='ACTIVE',
+            settings={} if settings is None else settings,
+            connected_account=account,
+        )
+
+    def _make_lead_and_step(self, campaign, email, channel_type='EMAIL'):
+        step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type=channel_type,
+            delay_minutes=0,
+            template_subject='Hi',
+            template_body='Hello',
+        )
+        lead = Lead.objects.create(organization=self.organization, email=email)
+        clead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            current_step=step,
+            status='ACTIVE',
+            next_execution_time=timezone.now() - timedelta(minutes=1),
+        )
+        return clead, step
+
+    def _send(self, clead, step, send_result='msg-id', side_effect=None):
+        with patch('campaigns.tasks.personalize_email', return_value=('Subject', 'Body')), \
+             patch('campaigns.tasks.send_gmail', return_value=send_result, side_effect=side_effect) as mock_send:
+            send_email_step(clead.id, step.id)
+        return mock_send
+
+    def _org_count(self, date=None):
+        row = DailySendCount.objects.filter(
+            organization=self.organization, date=date or timezone.now().date(),
+        ).first()
+        return row.count if row else 0
+
+    def _mailbox_count(self, account, date=None):
+        row = MailboxDailySendCount.objects.filter(
+            mailbox=account, date=date or timezone.now().date(),
+        ).first()
+        return row.count if row else 0
+
+    def _campaign_count(self, campaign, date=None):
+        row = CampaignDailySendCount.objects.filter(
+            campaign=campaign, date=date or timezone.now().date(),
+        ).first()
+        return row.count if row else 0
+
+    # --- Serializer validation ---
+
+    def test_serializer_accepts_valid_daily_limits_and_preserves_other_settings(self):
+        for settings_payload in (
+            {'daily_limit': 1, 'track_opens': False, 'track_clicks': True},
+            {'daily_limit': 100, 'stop_on_reply': False},
+            {'daily_limit': None, 'track_opens': True},
+            {'track_opens': False},
+            {},
+        ):
+            with self.subTest(settings=settings_payload):
+                response = self.client.post(
+                    '/api/v1/campaigns/',
+                    {'name': 'Valid campaign', 'settings': settings_payload},
+                    format='json',
+                )
+                self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+                self.assertEqual(response.data['settings'], settings_payload)
+
+    def test_serializer_rejects_invalid_daily_limit_values(self):
+        for bad_value in (0, -1, -100, '50', '', 50.0, 1.5, True, False):
+            with self.subTest(daily_limit=bad_value):
+                response = self.client.post(
+                    '/api/v1/campaigns/',
+                    {'name': 'Bad campaign', 'settings': {'daily_limit': bad_value}},
+                    format='json',
+                )
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn('settings', response.data)
+                self.assertIn('daily_limit', response.data['settings'])
+
+    def test_serializer_rejects_non_object_settings(self):
+        for bad_settings in ([], 'invalid', 123, True):
+            with self.subTest(settings=bad_settings):
+                response = self.client.post(
+                    '/api/v1/campaigns/',
+                    {'name': 'Bad settings', 'settings': bad_settings},
+                    format='json',
+                )
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn('settings', response.data)
+
+    def test_serializer_partial_update_preserves_and_validates_daily_limit(self):
+        campaign = self._make_campaign('Patchable', settings={'daily_limit': 25, 'track_opens': False})
+        url = f'/api/v1/campaigns/{campaign.id}/'
+
+        res_name = self.client.patch(url, {'name': 'Renamed'}, format='json')
+        self.assertEqual(res_name.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_name.data['settings'], {'daily_limit': 25, 'track_opens': False})
+
+        res_bad = self.client.patch(url, {'settings': {'daily_limit': 0}}, format='json')
+        self.assertEqual(res_bad.status_code, status.HTTP_400_BAD_REQUEST)
+        campaign.refresh_from_db()
+        self.assertEqual(campaign.settings, {'daily_limit': 25, 'track_opens': False})
+
+        res_ok = self.client.patch(url, {'settings': {'daily_limit': 10, 'track_clicks': False}}, format='json')
+        self.assertEqual(res_ok.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_ok.data['settings'], {'daily_limit': 10, 'track_clicks': False})
+
+        res_null = self.client.patch(url, {'settings': {'daily_limit': None}}, format='json')
+        self.assertEqual(res_null.status_code, status.HTTP_200_OK)
+        self.assertIsNone(res_null.data['settings']['daily_limit'])
+
+    # --- Model ---
+
+    def test_campaign_daily_send_count_uniqueness_independence_and_cascade(self):
+        from django.db import IntegrityError, transaction
+
+        today = timezone.now().date()
+        tomorrow = today + timedelta(days=1)
+        camp_a = self._make_campaign('Camp A')
+        camp_b = self._make_campaign('Camp B')
+
+        CampaignDailySendCount.objects.create(campaign=camp_a, date=today, count=2)
+        CampaignDailySendCount.objects.create(campaign=camp_a, date=tomorrow, count=1)
+        CampaignDailySendCount.objects.create(campaign=camp_b, date=today, count=3)
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                CampaignDailySendCount.objects.create(campaign=camp_a, date=today, count=1)
+
+        self.assertEqual(self._campaign_count(camp_a, today), 2)
+        self.assertEqual(self._campaign_count(camp_a, tomorrow), 1)
+        self.assertEqual(self._campaign_count(camp_b, today), 3)
+
+        camp_a.delete()
+        self.assertFalse(CampaignDailySendCount.objects.filter(campaign_id=camp_a.id).exists())
+        self.assertEqual(CampaignDailySendCount.objects.filter(campaign_id=camp_b.id).count(), 1)
+
+    # --- Atomic three-level quota reservation ---
+
+    def test_reserve_campaign_send_tracks_state_and_rolls_back_on_campaign_limit(self):
+        from campaigns.tasks import QuotaReservation, _reserve_campaign_send
+
+        today = timezone.now().date()
+        account = self._make_account(daily_send_limit=5)
+        camp_a = self._make_campaign('Limit 1', settings={'daily_limit': 1}, account=account)
+        camp_b = self._make_campaign('Limit 2', settings={'daily_limit': 2}, account=account)
+
+        r1 = _reserve_campaign_send(self.organization, account, today, campaign=camp_a)
+        self.assertIsInstance(r1, QuotaReservation)
+        self.assertTrue(r1)
+        self.assertTrue(r1.allowed)
+        self.assertTrue(r1.mailbox_reserved)
+        self.assertTrue(r1.campaign_reserved)
+        self.assertIsNone(r1.blocked_by)
+
+        r2 = _reserve_campaign_send(self.organization, account, today, campaign=camp_a)
+        self.assertFalse(r2)
+        self.assertFalse(r2.allowed)
+        self.assertFalse(r2.mailbox_reserved)
+        self.assertFalse(r2.campaign_reserved)
+        self.assertEqual(r2.blocked_by, 'campaign')
+        # Org and mailbox increments were rolled back when campaign quota failed.
+        self.assertEqual(self._org_count(today), 1)
+        self.assertEqual(self._mailbox_count(account, today), 1)
+        self.assertEqual(self._campaign_count(camp_a, today), 1)
+
+        # Campaign B still has its own independent quota.
+        r3 = _reserve_campaign_send(self.organization, account, today, campaign=camp_b)
+        self.assertTrue(r3.allowed)
+        self.assertEqual(self._org_count(today), 2)
+        self.assertEqual(self._mailbox_count(account, today), 2)
+        self.assertEqual(self._campaign_count(camp_a, today), 1)
+        self.assertEqual(self._campaign_count(camp_b, today), 1)
+
+    def test_reserve_respects_org_and_mailbox_limits_over_campaign_limit(self):
+        from campaigns.tasks import _reserve_campaign_send
+
+        today = timezone.now().date()
+        self.organization.global_daily_send_limit = 2
+        self.organization.save(update_fields=['global_daily_send_limit'])
+        account = self._make_account(daily_send_limit=1)
+        camp_a = self._make_campaign('Camp A', settings={'daily_limit': 10}, account=account)
+        camp_b = self._make_campaign('Camp B', settings={'daily_limit': 10}, account=self._make_account('b@acme.test'))
+
+        self.assertTrue(_reserve_campaign_send(self.organization, account, today, campaign=camp_a).allowed)
+
+        blocked_mailbox = _reserve_campaign_send(self.organization, account, today, campaign=camp_a)
+        self.assertFalse(blocked_mailbox.allowed)
+        self.assertEqual(blocked_mailbox.blocked_by, 'mailbox')
+        self.assertEqual(self._org_count(today), 1)
+        self.assertEqual(self._mailbox_count(account, today), 1)
+        self.assertEqual(self._campaign_count(camp_a, today), 1)
+
+        self.assertTrue(_reserve_campaign_send(self.organization, camp_b.connected_account, today, campaign=camp_b).allowed)
+
+        blocked_org = _reserve_campaign_send(self.organization, camp_b.connected_account, today, campaign=camp_b)
+        self.assertFalse(blocked_org.allowed)
+        self.assertEqual(blocked_org.blocked_by, 'organization')
+        self.assertEqual(self._org_count(today), 2)
+        self.assertEqual(self._campaign_count(camp_b, today), 1)
+
+    def test_campaign_limit_enforced_without_mailbox_and_without_mailbox_limit(self):
+        from campaigns.tasks import _reserve_campaign_send
+
+        today = timezone.now().date()
+        no_mailbox = self._make_campaign('No Mailbox', settings={'daily_limit': 1}, account=None)
+        r1 = _reserve_campaign_send(self.organization, None, today, campaign=no_mailbox)
+        self.assertTrue(r1.allowed)
+        self.assertFalse(r1.mailbox_reserved)
+        self.assertTrue(r1.campaign_reserved)
+        r2 = _reserve_campaign_send(self.organization, None, today, campaign=no_mailbox)
+        self.assertFalse(r2.allowed)
+        self.assertEqual(r2.blocked_by, 'campaign')
+
+        unlimited_mailbox = self._make_account('unlim@acme.test', daily_send_limit=None)
+        camp = self._make_campaign('Unlim Mailbox', settings={'daily_limit': 1}, account=unlimited_mailbox)
+        r3 = _reserve_campaign_send(self.organization, unlimited_mailbox, today, campaign=camp)
+        self.assertTrue(r3.allowed)
+        self.assertFalse(r3.mailbox_reserved)
+        self.assertTrue(r3.campaign_reserved)
+        self.assertFalse(_reserve_campaign_send(self.organization, unlimited_mailbox, today, campaign=camp).allowed)
+
+    def test_unlimited_null_and_legacy_campaign_settings_and_three_arg_compat(self):
+        from campaigns.tasks import _release_campaign_send, _reserve_campaign_send
+
+        today = timezone.now().date()
+        for label, settings_val in (
+            ('omitted', {}),
+            ('null', {'daily_limit': None}),
+        ):
+            with self.subTest(label=label):
+                camp = self._make_campaign(label, settings=settings_val)
+                res = _reserve_campaign_send(self.organization, None, today, campaign=camp)
+                self.assertTrue(res.allowed)
+                self.assertFalse(res.campaign_reserved)
+                self.assertEqual(self._campaign_count(camp, today), 0)
+
+        for label, settings_val in (
+            ('legacy-zero', {'daily_limit': 0}),
+            ('legacy-negative', {'daily_limit': -5}),
+            ('legacy-str', {'daily_limit': '5'}),
+            ('legacy-float', {'daily_limit': 2.5}),
+            ('legacy-bool', {'daily_limit': True}),
+        ):
+            with self.subTest(label=label):
+                camp = self._make_campaign(label, settings=settings_val)
+                with self.assertLogs('campaigns.tasks', level='WARNING') as logs:
+                    res = _reserve_campaign_send(self.organization, None, today, campaign=camp)
+                self.assertTrue(any('Ignoring invalid daily_limit' in msg for msg in logs.output))
+                self.assertTrue(res.allowed)
+                self.assertFalse(res.campaign_reserved)
+                self.assertEqual(self._campaign_count(camp, today), 0)
+
+        # Backwards-compatible 3-argument helper invocation with capped mailbox.
+        account = self._make_account('compat@acme.test', daily_send_limit=2)
+        before_org = self._org_count(today)
+        legacy_res = _reserve_campaign_send(self.organization, account, today)
+        self.assertTrue(legacy_res)
+        self.assertTrue(legacy_res.mailbox_reserved)
+        self.assertFalse(legacy_res.campaign_reserved)
+        self.assertEqual(self._mailbox_count(account, today), 1)
+        _release_campaign_send(self.organization, account, today)
+        self.assertEqual(self._org_count(today), before_org)
+        self.assertEqual(self._mailbox_count(account, today), 0)
+
+    def test_reserve_reads_persisted_campaign_settings_not_stale_instance(self):
+        from campaigns.tasks import _reserve_campaign_send
+
+        today = timezone.now().date()
+        campaign = self._make_campaign('Stale test', settings={'daily_limit': 100})
+        # Simulate another request tightening the limit after this worker loaded the row.
+        Campaign.objects.filter(pk=campaign.pk).update(settings={'daily_limit': 1})
+        self.assertEqual(campaign.settings['daily_limit'], 100)
+
+        r1 = _reserve_campaign_send(self.organization, None, today, campaign=campaign)
+        r2 = _reserve_campaign_send(self.organization, None, today, campaign=campaign)
+        self.assertTrue(r1.allowed)
+        self.assertTrue(r1.campaign_reserved)
+        self.assertFalse(r2.allowed)
+        self.assertEqual(r2.blocked_by, 'campaign')
+        self.assertEqual(self._campaign_count(campaign, today), 1)
+        self.assertEqual(self._org_count(today), 1)
+
+    def test_reserve_blocks_when_campaign_deleted_before_lock(self):
+        from campaigns.tasks import _reserve_campaign_send
+
+        today = timezone.now().date()
+        campaign = self._make_campaign('Deleted', settings={'daily_limit': 5})
+        Campaign.objects.filter(pk=campaign.pk).delete()
+
+        res = _reserve_campaign_send(self.organization, None, today, campaign=campaign)
+        self.assertFalse(res.allowed)
+        self.assertEqual(res.blocked_by, 'campaign')
+        self.assertEqual(self._org_count(today), 0)
+
+    # --- Explicit reservation state & rollback safety ---
+
+    def test_release_uses_explicit_reservation_flags_after_settings_change(self):
+        from campaigns.tasks import _release_campaign_send, _reserve_campaign_send
+
+        today = timezone.now().date()
+        account = self._make_account(daily_send_limit=5)
+        campaign = self._make_campaign('Mutable', settings={'daily_limit': 5}, account=account)
+
+        # Case 1: reserved while enabled, then limits removed before rollback.
+        res = _reserve_campaign_send(self.organization, account, today, campaign=campaign)
+        self.assertTrue(res.mailbox_reserved)
+        self.assertTrue(res.campaign_reserved)
+        account.daily_send_limit = None
+        account.save(update_fields=['daily_send_limit'])
+        campaign.settings = {}
+        campaign.save(update_fields=['settings'])
+
+        _release_campaign_send(
+            self.organization, account, today, campaign=campaign,
+            mailbox_reserved=res.mailbox_reserved,
+            campaign_reserved=res.campaign_reserved,
+        )
+        self.assertEqual(self._org_count(today), 0)
+        self.assertEqual(self._mailbox_count(account, today), 0)
+        self.assertEqual(self._campaign_count(campaign, today), 0)
+
+        # Case 2: reserved while unlimited, then limits enabled before rollback.
+        MailboxDailySendCount.objects.filter(mailbox=account, date=today).update(count=1)
+        CampaignDailySendCount.objects.filter(campaign=campaign, date=today).update(count=1)
+        res2 = _reserve_campaign_send(self.organization, account, today, campaign=campaign)
+        self.assertFalse(res2.mailbox_reserved)
+        self.assertFalse(res2.campaign_reserved)
+        account.daily_send_limit = 5
+        account.save(update_fields=['daily_send_limit'])
+        campaign.settings = {'daily_limit': 5}
+        campaign.save(update_fields=['settings'])
+
+        _release_campaign_send(
+            self.organization, account, today, campaign=campaign,
+            mailbox_reserved=res2.mailbox_reserved,
+            campaign_reserved=res2.campaign_reserved,
+        )
+        self.assertEqual(self._org_count(today), 0)
+        self.assertEqual(self._mailbox_count(account, today), 1)
+        self.assertEqual(self._campaign_count(campaign, today), 1)
+
+        # Underflow guard only: count__gt=0 prevents negative values when count is already 0.
+        # (Exactly-once release per reservation is enforced by send_email_step's control flow,
+        # not by _release_campaign_send itself.)
+        _release_campaign_send(
+            self.organization, account, today, campaign=campaign,
+            mailbox_reserved=True, campaign_reserved=True,
+        )
+        _release_campaign_send(
+            self.organization, account, today, campaign=campaign,
+            mailbox_reserved=True, campaign_reserved=True,
+        )
+        self.assertEqual(self._org_count(today), 0)
+        self.assertEqual(self._mailbox_count(account, today), 0)
+        self.assertEqual(self._campaign_count(campaign, today), 0)
+
+    def test_send_email_step_defers_releases_on_failure_and_keeps_io_outside_tx(self):
+        account = self._make_account(daily_send_limit=10)
+        camp_a = self._make_campaign('Camp A', settings={'daily_limit': 1}, account=account)
+        camp_b = self._make_campaign('Camp B', settings={'daily_limit': 1}, account=account)
+        lead_a1, step_a = self._make_lead_and_step(camp_a, 'a1@recipient.test')
+        lead_a2 = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=camp_a,
+            lead=Lead.objects.create(organization=self.organization, email='a2@recipient.test'),
+            current_step=step_a,
+            status='ACTIVE',
+            next_execution_time=timezone.now() - timedelta(minutes=1),
+        )
+        lead_b1, step_b = self._make_lead_and_step(camp_b, 'b1@recipient.test')
+
+        # Failed send releases all three counters and allows retry.
+        outer_savepoints = list(connection.savepoint_ids)
+        def fail_and_check_tx(*args, **kwargs):
+            self.assertEqual(list(connection.savepoint_ids), outer_savepoints)
+            raise RuntimeError('gmail down')
+
+        self._send(lead_a1, step_a, side_effect=fail_and_check_tx)
+        self.assertEqual(self._org_count(), 0)
+        self.assertEqual(self._mailbox_count(account), 0)
+        self.assertEqual(self._campaign_count(camp_a), 0)
+
+        # Retry succeeds and leaves IO outside any new transaction/savepoint.
+        def succeed_and_check_tx(*args, **kwargs):
+            self.assertEqual(list(connection.savepoint_ids), outer_savepoints)
+            return 'msg-ok'
+
+        lead_a1.next_execution_time = timezone.now() - timedelta(minutes=1)
+        lead_a1.save(update_fields=['next_execution_time'])
+        self.assertTrue(self._send(lead_a1, step_a, side_effect=succeed_and_check_tx).called)
+        self.assertEqual(self._campaign_count(camp_a), 1)
+
+        # Second lead in Camp A is deferred to start of next UTC day and stays ACTIVE.
+        self.assertFalse(self._send(lead_a2, step_a).called)
+        lead_a2.refresh_from_db()
+        self.assertEqual(lead_a2.status, 'ACTIVE')
+        self.assertEqual(lead_a2.current_step_id, step_a.id)
+        tomorrow = timezone.now().date() + timedelta(days=1)
+        self.assertEqual(lead_a2.next_execution_time.date(), tomorrow)
+        self.assertEqual(lead_a2.next_execution_time.hour, 0)
+        self.assertEqual(lead_a2.next_execution_time.minute, 0)
+
+        # Camp B can still send on the same mailbox.
+        self.assertTrue(self._send(lead_b1, step_b).called)
+        self.assertEqual(self._campaign_count(camp_b), 1)
+        self.assertEqual(self._mailbox_count(account), 2)
+        self.assertEqual(self._org_count(), 2)
+
+        # New UTC day allows lead_a2 to send again.
+        next_day_now = timezone.now() + timedelta(days=1)
+        with patch('campaigns.tasks.timezone.now', return_value=next_day_now):
+            self.assertTrue(self._send(lead_a2, step_a).called)
+        self.assertEqual(self._campaign_count(camp_a, next_day_now.date()), 1)
+
+    def test_send_email_step_rolls_back_changed_campaign_settings_after_reserve(self):
+        account = self._make_account(daily_send_limit=10)
+        campaign = self._make_campaign('Changed mid-send', settings={'daily_limit': 1}, account=account)
+        clead, step = self._make_lead_and_step(campaign, 'mid@recipient.test')
+
+        def mutate_and_fail(*args, **kwargs):
+            # Simulate settings edited in DB and in-memory while email dispatch is in flight.
+            Campaign.objects.filter(pk=campaign.pk).update(settings={})
+            clead.campaign.settings = {}
+            raise RuntimeError('smtp timeout')
+
+        from campaigns.tasks import _release_campaign_send as real_release
+        with patch('campaigns.tasks._release_campaign_send', wraps=real_release) as spy_release:
+            self._send(clead, step, side_effect=mutate_and_fail)
+        spy_release.assert_called_once()
+        self.assertEqual(self._org_count(), 0)
+        self.assertEqual(self._mailbox_count(account), 0)
+        self.assertEqual(self._campaign_count(campaign), 0)
+
+    def test_campaign_limit_deferral_releases_sending_claim_lease(self):
+        campaign = self._make_campaign('Claim Deferral', settings={'daily_limit': 1})
+        clead, step = self._make_lead_and_step(campaign, 'claim-defer@recipient.test')
+        CampaignDailySendCount.objects.create(
+            campaign=campaign, date=timezone.now().date(), count=1,
+        )
+
+        self.assertFalse(self._send(clead, step).called)
+
+        clead.refresh_from_db()
+        self.assertEqual(clead.status, 'ACTIVE')
+        self.assertEqual(clead.current_step_id, step.id)
+        self.assertIsNone(clead.sending_claimed_at)
+        self.assertIsNone(clead.sending_claim_token)
+        self.assertEqual(clead.next_execution_time.date(), timezone.now().date() + timedelta(days=1))
+        self.assertEqual(clead.next_execution_time.hour, 0)
+        self.assertEqual(clead.next_execution_time.minute, 0)
+
+    def test_lost_lease_before_provider_dispatch_releases_reserved_quotas_after_settings_change(self):
+        account = self._make_account(daily_send_limit=5)
+        campaign = self._make_campaign('Lost Lease Quota', settings={'daily_limit': 5}, account=account)
+        clead, step = self._make_lead_and_step(campaign, 'lost-lease@recipient.test')
+
+        def mutate_and_take_over(*args, **kwargs):
+            # Simulate settings edited AND lease taken over during slow AI personalization.
+            Campaign.objects.filter(pk=campaign.pk).update(settings={})
+            ConnectedEmailAccount.objects.filter(pk=account.pk).update(daily_send_limit=None)
+            CampaignLead.objects.all_tenants().filter(pk=clead.pk).update(
+                sending_claim_token='run:replacement-worker',
+                sending_claimed_at=timezone.now(),
+            )
+            return ('Subject', 'Body')
+
+        with patch('campaigns.tasks.personalize_email', side_effect=mutate_and_take_over), \
+             patch('campaigns.tasks.send_gmail') as mock_send:
+            send_email_step(clead.id, step.id)
+
+        mock_send.assert_not_called()
+        self.assertEqual(self._org_count(), 0)
+        self.assertEqual(self._mailbox_count(account), 0)
+        self.assertEqual(self._campaign_count(campaign), 0)
+        # Replacement worker's claim must remain untouched.
+        clead.refresh_from_db()
+        self.assertEqual(clead.sending_claim_token, 'run:replacement-worker')
+
+
+class CampaignDailyLimitConcurrencyTests(TransactionTestCase):
+    def _run_concurrent_reserve(self, campaign, org, today, workers=5):
+        import threading
+        from django.db import OperationalError, close_old_connections, connections
+        from campaigns.tasks import _reserve_campaign_send
+
+        barrier = threading.Barrier(workers)
+        results = []
+        contention_errors = []
+        unexpected_errors = []
+        lock = threading.Lock()
+
+        def worker():
+            close_old_connections()
+            try:
+                barrier.wait(timeout=5)
+                res = _reserve_campaign_send(org, None, today, campaign=campaign)
+                with lock:
+                    results.append(res.allowed)
+            except OperationalError as exc:
+                msg = str(exc).lower()
+                with lock:
+                    if connection.vendor == 'sqlite' and ('locked' in msg or 'busy' in msg):
+                        contention_errors.append(str(exc))
+                    else:
+                        unexpected_errors.append(exc)
+            except Exception as exc:
+                with lock:
+                    unexpected_errors.append(exc)
+            finally:
+                connections.close_all()
+
+        threads = [threading.Thread(target=worker) for _ in range(workers)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+            self.assertFalse(t.is_alive(), 'Worker thread did not terminate within timeout')
+
+        self.assertEqual(unexpected_errors, [])
+        self.assertEqual(len(results) + len(contention_errors), workers)
+        return results, contention_errors
+
+    def test_concurrent_reservations_respect_campaign_limit_existing_rows(self):
+        org = Organization.objects.create(name='Conc Org', global_daily_send_limit=50)
+        campaign = Campaign.objects.create(
+            organization=org,
+            name='Conc Campaign',
+            status='ACTIVE',
+            settings={'daily_limit': 1},
+        )
+        today = timezone.now().date()
+        # Pre-create rows so SQLite tests conditional UPDATE atomicity cleanly.
+        DailySendCount.objects.create(organization=org, date=today, count=0)
+        CampaignDailySendCount.objects.create(campaign=campaign, date=today, count=0)
+
+        results, _ = self._run_concurrent_reserve(campaign, org, today, workers=5)
+
+        self.assertEqual(results.count(True), 1)
+        self.assertEqual(
+            CampaignDailySendCount.objects.get(campaign=campaign, date=today).count,
+            1,
+        )
+        self.assertEqual(
+            DailySendCount.objects.get(organization=org, date=today).count,
+            1,
+        )
+
+    def test_concurrent_reservations_respect_campaign_limit_missing_rows(self):
+        org = Organization.objects.create(name='Conc Missing Org', global_daily_send_limit=50)
+        campaign = Campaign.objects.create(
+            organization=org,
+            name='Conc Missing Campaign',
+            status='ACTIVE',
+            settings={'daily_limit': 1},
+        )
+        today = timezone.now().date()
+
+        results, _ = self._run_concurrent_reserve(campaign, org, today, workers=5)
+
+        granted = results.count(True)
+        self.assertLessEqual(granted, 1)
+        if connection.vendor != 'sqlite':
+            self.assertEqual(granted, 1)
+        camp_row = CampaignDailySendCount.objects.filter(campaign=campaign, date=today).first()
+        org_row = DailySendCount.objects.filter(organization=org, date=today).first()
+        self.assertEqual(camp_row.count if camp_row else 0, granted)
+        self.assertEqual(org_row.count if org_row else 0, granted)
+
+    def test_send_email_step_executes_external_io_outside_transaction(self):
+        org = Organization.objects.create(name='IO Tx Org', global_daily_send_limit=10)
+        user = User.objects.create_user(
+            email='iotx@acme.test',
+            password='StrongPass123!',
+            organization=org,
+            role='ADMIN',
+        )
+        account = ConnectedEmailAccount.objects.create(
+            organization=org,
+            connected_by=user,
+            email_address='iotx-sender@acme.test',
+            provider='GOOGLE',
+            access_token='token',
+            refresh_token='refresh',
+            daily_send_limit=10,
+        )
+        campaign = Campaign.objects.create(
+            organization=org,
+            name='IO Tx Campaign',
+            status='ACTIVE',
+            settings={'daily_limit': 1},
+            connected_account=account,
+        )
+        step = SequenceStep.objects.create(
+            organization=org,
+            campaign=campaign,
+            step_order=1,
+            channel_type='EMAIL',
+            delay_minutes=0,
+            template_subject='Hi',
+            template_body='Hello',
+        )
+        lead = Lead.objects.create(organization=org, email='iotx-lead@recipient.test')
+        clead = CampaignLead.objects.create(
+            organization=org,
+            campaign=campaign,
+            lead=lead,
+            current_step=step,
+            status='ACTIVE',
+            next_execution_time=timezone.now() - timedelta(minutes=1),
+        )
+
+        observed = {}
+
+        def personalize_and_record(*args, **kwargs):
+            observed['personalize_in_atomic_block'] = connection.in_atomic_block
+            observed['campaign_count_at_personalize'] = CampaignDailySendCount.objects.get(
+                campaign=campaign, date=timezone.now().date(),
+            ).count
+            return ('Subject', 'Body')
+
+        def send_and_record(*args, **kwargs):
+            observed['send_in_atomic_block'] = connection.in_atomic_block
+            return 'msg-tx-check'
+
+        with patch('campaigns.tasks.personalize_email', side_effect=personalize_and_record) as mock_ai, \
+             patch('campaigns.tasks.send_gmail', side_effect=send_and_record) as mock_send:
+            send_email_step(clead.id, step.id)
+
+        mock_ai.assert_called_once()
+        mock_send.assert_called_once()
+        self.assertFalse(observed['personalize_in_atomic_block'])
+        self.assertEqual(observed['campaign_count_at_personalize'], 1)
+        self.assertFalse(observed['send_in_atomic_block'])

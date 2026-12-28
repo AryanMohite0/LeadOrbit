@@ -9,6 +9,7 @@ import urllib.parse
 import uuid
 
 import requests
+from dataclasses import dataclass
 from datetime import timedelta
 
 from bs4 import BeautifulSoup
@@ -37,6 +38,7 @@ from .notifications import notify_email_bounced
 from .models import (
     MAILBOX_WARMUP_LIMITS,
     Campaign,
+    CampaignDailySendCount,
     CampaignLead,
     ConnectedEmailAccount,
     DailySendCount,
@@ -928,28 +930,110 @@ def _release_daily_send(organization, today):
     ).update(count=F('count') - 1)
 
 
-def _reserve_campaign_send(organization, account, today):
-    if account is None or account.daily_send_limit is None:
-        return _reserve_daily_send(organization, today)
+@dataclass(frozen=True)
+class QuotaReservation:
+    allowed: bool
+    mailbox_reserved: bool = False
+    campaign_reserved: bool = False
+    blocked_by: str | None = None
+
+    def __bool__(self):
+        return self.allowed
+
+
+def _get_campaign_daily_limit(campaign):
+    if campaign is None:
+        return None
+    settings = campaign.settings if isinstance(campaign.settings, dict) else {}
+    if 'daily_limit' not in settings or settings['daily_limit'] is None:
+        return None
+    limit = settings['daily_limit']
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        logger.warning(
+            "Ignoring invalid daily_limit setting on campaign %s (type=%s); treating as unlimited.",
+            campaign.pk,
+            type(limit).__name__,
+        )
+        return None
+    return limit
+
+
+def _reserve_campaign_send(organization, account, today, campaign=None):
+    reserve_mailbox = account is not None and account.daily_send_limit is not None
 
     with transaction.atomic():
+        # Lock Campaign first to match CampaignSerializer.update/enroll lock order
+        # and read persisted settings rather than a potentially stale instance.
+        if campaign is not None:
+            fresh_campaign = (
+                Campaign.objects.all_tenants()
+                .select_for_update()
+                .only('id', 'settings')
+                .filter(pk=campaign.pk)
+                .first()
+            )
+            if fresh_campaign is None:
+                return QuotaReservation(allowed=False, blocked_by='campaign')
+            campaign = fresh_campaign
+
+        campaign_limit = _get_campaign_daily_limit(campaign)
+        reserve_campaign = campaign_limit is not None
+
         if not _reserve_daily_send(organization, today):
-            return False
-        usage, _ = MailboxDailySendCount.objects.get_or_create(mailbox=account, date=today)
-        if MailboxDailySendCount.objects.filter(
-            pk=usage.pk, count__lt=account.daily_send_limit,
-        ).update(count=F('count') + 1):
-            return True
-        transaction.set_rollback(True)
-        return False
+            return QuotaReservation(allowed=False, blocked_by='organization')
+
+        mailbox_reserved = False
+        if reserve_mailbox:
+            usage, _ = MailboxDailySendCount.objects.get_or_create(mailbox=account, date=today)
+            taken = MailboxDailySendCount.objects.filter(
+                pk=usage.pk, count__lt=account.daily_send_limit,
+            ).update(count=F('count') + 1)
+            if not taken:
+                transaction.set_rollback(True)
+                return QuotaReservation(allowed=False, blocked_by='mailbox')
+            mailbox_reserved = True
+
+        campaign_reserved = False
+        if reserve_campaign:
+            usage, _ = CampaignDailySendCount.objects.get_or_create(campaign=campaign, date=today)
+            taken = CampaignDailySendCount.objects.filter(
+                pk=usage.pk, count__lt=campaign_limit,
+            ).update(count=F('count') + 1)
+            if not taken:
+                transaction.set_rollback(True)
+                return QuotaReservation(allowed=False, blocked_by='campaign')
+            campaign_reserved = True
+
+        return QuotaReservation(
+            allowed=True,
+            mailbox_reserved=mailbox_reserved,
+            campaign_reserved=campaign_reserved,
+        )
 
 
-def _release_campaign_send(organization, account, today):
+def _release_campaign_send(
+    organization,
+    account,
+    today,
+    campaign=None,
+    *,
+    mailbox_reserved=None,
+    campaign_reserved=False,
+):
+    # Preserve legacy 3-arg release behavior when mailbox_reserved is omitted,
+    # while production callers pass explicit reservation-time booleans.
+    if mailbox_reserved is None:
+        mailbox_reserved = account is not None and account.daily_send_limit is not None
+
     with transaction.atomic():
         _release_daily_send(organization, today)
-        if account is not None and account.daily_send_limit is not None:
+        if mailbox_reserved and account is not None:
             MailboxDailySendCount.objects.filter(
                 mailbox=account, date=today, count__gt=0,
+            ).update(count=F('count') - 1)
+        if campaign_reserved and campaign is not None:
+            CampaignDailySendCount.objects.filter(
+                campaign=campaign, date=today, count__gt=0,
             ).update(count=F('count') - 1)
 
 
@@ -1203,8 +1287,16 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
 
         organization = clead.campaign.organization
         account = clead.campaign.connected_account
+        campaign = clead.campaign
         quota_now = timezone.now()
-        if not _reserve_campaign_send(organization, account, quota_now.date()):
+        reservation = _reserve_campaign_send(
+            organization,
+            account,
+            quota_now.date(),
+            campaign=campaign,
+        )
+        if not reservation.allowed:
+            blocked_by = reservation.blocked_by or 'daily'
             _release_send_claim(
                 clead.id,
                 active_claim_token,
@@ -1212,7 +1304,7 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
             )
             active_claim_token = None
             logger.info(
-                f"Organization or mailbox daily send limit reached; "
+                f"{blocked_by.capitalize()} daily send limit reached; "
                 f"deferring {clead.lead.email} to tomorrow."
             )
             return
@@ -1234,7 +1326,14 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
                     f"Lost sending lease before provider dispatch for {clead.lead.email} "
                     f"on step {step.step_order}; aborting duplicate send."
                 )
-                _release_campaign_send(organization, account, quota_now.date())
+                _release_campaign_send(
+                    organization,
+                    account,
+                    quota_now.date(),
+                    campaign=campaign,
+                    mailbox_reserved=reservation.mailbox_reserved,
+                    campaign_reserved=reservation.campaign_reserved,
+                )
                 return
 
             if account:
@@ -1282,7 +1381,14 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
                 logger.info(f"Mock SENDING EMAIL to {clead.lead.email} | Subject: {subject}")
         except Exception as send_err:
             logger.error(f"Email send failed for {clead.lead.email}: {send_err}")
-            _release_campaign_send(organization, account, quota_now.date())
+            _release_campaign_send(
+                organization,
+                account,
+                quota_now.date(),
+                campaign=campaign,
+                mailbox_reserved=reservation.mailbox_reserved,
+                campaign_reserved=reservation.campaign_reserved,
+            )
             _release_send_claim(
                 clead.id,
                 active_claim_token,

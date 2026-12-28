@@ -91,6 +91,21 @@ class CampaignSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("Connected account not found for the current user.")
         return value
 
+    def validate_settings(self, value):
+        if not isinstance(value, dict):
+            raise serializers.ValidationError('Settings must be a JSON object.')
+        if 'daily_limit' in value:
+            daily_limit = value['daily_limit']
+            if daily_limit is not None and (
+                isinstance(daily_limit, bool)
+                or not isinstance(daily_limit, int)
+                or daily_limit < 1
+            ):
+                raise serializers.ValidationError({
+                    'daily_limit': 'Must be a positive integer or null.',
+                })
+        return value
+
     @transaction.atomic
     def create(self, validated_data):
         connected_account_id = validated_data.pop('connected_account_id', None)
