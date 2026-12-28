@@ -156,6 +156,8 @@ class CampaignLead(TenantModel):
     current_step = models.ForeignKey(SequenceStep, on_delete=models.SET_NULL, null=True, blank=True)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='ENROLLED')
     next_execution_time = models.DateTimeField(null=True, blank=True)
+    sending_claimed_at = models.DateTimeField(null=True, blank=True)
+    sending_claim_token = models.CharField(max_length=64, null=True, blank=True)
     last_sent_message_id = models.CharField(max_length=255, null=True, blank=True)
     sent_message_ids = models.JSONField(default=list, blank=True)
     processed_reply_ids = models.JSONField(default=list, blank=True)
@@ -228,5 +230,23 @@ class MailboxDailySendCount(models.Model):
             models.UniqueConstraint(
                 fields=['mailbox', 'date'],
                 name='unique_daily_send_count_per_mailbox',
+            ),
+        ]
+
+
+class CampaignDailySendCount(models.Model):
+    campaign = models.ForeignKey(
+        Campaign,
+        on_delete=models.CASCADE,
+        related_name='daily_send_counts',
+    )
+    date = models.DateField()
+    count = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['campaign', 'date'],
+                name='unique_daily_send_count_per_campaign',
             ),
         ]
